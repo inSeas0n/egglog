@@ -523,6 +523,16 @@ impl TermDag {
             Range(usize, usize),
         }
 
+        impl TermSpan {
+            #[inline]
+            fn len(self) -> usize {
+                match self {
+                    Self::Len(n) => n,
+                    Self::Lit(start, end) | Self::Range(start, end) => end - start,
+                }
+            }
+        }
+
         // First compute exact UTF-8 byte lengths over the reachable DAG so
         // `result` can be allocated once without repeated exponential reallocs.
         // Literals are formatted once into `lit_buf` and copied in pass 2.
@@ -549,15 +559,8 @@ impl TermDag {
                             .and_then(|n| n.checked_add(children.len()))
                             .expect("term string length overflows usize");
                         for &c in children {
-                            let child_len = match spans[&c] {
-                                TermSpan::Len(n) => n,
-                                TermSpan::Lit(start, end) => end - start,
-                                TermSpan::Range(..) => {
-                                    unreachable!("child length must be computed before parent")
-                                }
-                            };
                             len = len
-                                .checked_add(child_len)
+                                .checked_add(spans[&c].len())
                                 .expect("term string length overflows usize");
                         }
                         spans.insert(id, TermSpan::Len(len));
@@ -581,29 +584,13 @@ impl TermDag {
             }
         }
 
-        let total_len = match spans[&term] {
-            TermSpan::Len(n) => n,
-            TermSpan::Lit(start, end) => end - start,
-            TermSpan::Range(..) => unreachable!("root length must be computed"),
-        };
+        let total_len = spans[&term].len();
         let mut result = String::with_capacity(total_len);
         // use a stack to avoid stack overflow
         let mut stack = vec![(term, false, None)];
         while let Some((id, space_before, start_index)) = stack.pop() {
             if space_before {
                 result.push(' ');
-            }
-
-            match spans.get(&id) {
-                Some(&TermSpan::Range(start, end)) => {
-                    result.extend_from_within(start..end);
-                    continue;
-                }
-                Some(&TermSpan::Lit(start, end)) => {
-                    result.push_str(&lit_buf[start..end]);
-                    continue;
-                }
-                _ => {}
             }
 
             match &self.nodes[id] {
@@ -616,6 +603,8 @@ impl TermDag {
                     if let Some(start_index) = start_index {
                         result.push(')');
                         spans.insert(id, TermSpan::Range(start_index, result.len()));
+                    } else if let TermSpan::Range(start, end) = spans[&id] {
+                        result.extend_from_within(start..end);
                     } else {
                         stack.push((id, false, Some(result.len())));
                         result.push('(');
@@ -625,7 +614,11 @@ impl TermDag {
                         }
                     }
                 }
-                Term::Lit(_) => unreachable!("literals are emitted from lit_buf"),
+                Term::Lit(_) => {
+                    if let TermSpan::Lit(start, end) = spans[&id] {
+                        result.push_str(&lit_buf[start..end]);
+                    }
+                }
                 Term::Var(v) => {
                     result.push_str(v);
                 }
@@ -850,6 +843,66 @@ mod tests {
         let got = td.to_string(cur);
         assert_eq!(got, expected);
         assert!(got.capacity() >= got.len());
+    }
+
+    #[test]
+    fn test_to_string_diamond_shared_children_across_distinct_parents() {
+        let mut td = TermDag::default();
+        let var = td.var("π".into());
+        let lit_str = td.lit(Literal::String("«Ω»".into()));
+        let lit_int = td.lit(Literal::Int(0));
+        let nil = td.app("∅".into(), vec![]);
+        let shared = td.app("pair".into(), vec![lit_str, var, nil]);
+        let left = td.app("λ-left".into(), vec![lit_int, var, nil, shared]);
+        let right = td.app("λ-right".into(), vec![lit_int, var, nil, shared]);
+        let dup_lit = td.app("dup-lit".into(), vec![lit_str, lit_str, lit_int]);
+        let root = td.app("root".into(), vec![left, right, dup_lit, shared]);
+
+        let expected = format!("{}", td.term_to_expr(&root, span!()));
+        let got = td.to_string(root);
+        assert_eq!(got, expected);
+        assert_eq!(
+            got,
+            "(root (λ-left 0 π (∅) (pair \"«Ω»\" π (∅))) (λ-right 0 π (∅) (pair \"«Ω»\" π (∅))) (dup-lit \"«Ω»\" \"«Ω»\" 0) (pair \"«Ω»\" π (∅)))"
+        );
+        assert!(got.capacity() >= got.len());
+    }
+
+    #[test]
+    fn test_to_string_top_level_fast_paths_utf8_and_nullary() {
+        let mut td = TermDag::default();
+        let v_ascii = td.var("x".into());
+        let v_utf8 = td.var("变量".into());
+        let l_false = td.lit(Literal::Bool(false));
+        let l_min = td.lit(Literal::Int(i64::MIN));
+        let l_utf8 = td.lit(Literal::String("α\\β\tγ".into()));
+        let null_empty = td.app(String::new(), vec![]);
+        let null_utf8 = td.app("λ∅".into(), vec![]);
+
+        assert_eq!(td.to_string(v_ascii), "x");
+        assert_eq!(td.to_string(v_utf8), "变量");
+        assert_eq!(td.to_string(l_false), "false");
+        assert_eq!(td.to_string(l_min), i64::MIN.to_string());
+        assert_eq!(td.to_string(l_utf8), "\"α\\\\β\tγ\"");
+        assert_eq!(td.to_string(null_empty), "()");
+        let null_utf8_str = td.to_string(null_utf8);
+        assert_eq!(null_utf8_str, "(λ∅)");
+        assert!(null_utf8_str.capacity() >= null_utf8_str.len());
+    }
+
+    #[test]
+    fn test_to_string_deep_chain_with_shared_leaves() {
+        let mut td = TermDag::default();
+        let leaf_lit = td.lit(Literal::Int(7));
+        let leaf_var = td.var("z".into());
+        let mut cur = td.app("base".into(), vec![leaf_lit, leaf_var]);
+        for _ in 0..256 {
+            cur = td.app("s".into(), vec![cur, leaf_lit]);
+        }
+        let got = td.to_string(cur);
+        assert!(got.starts_with(&"(s ".repeat(256)));
+        assert!(got.contains("(base 7 z)"));
+        assert!(got.ends_with(&" 7)".repeat(256)));
     }
 
     #[test]
