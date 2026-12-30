@@ -403,4 +403,33 @@ mod tests {
             "(Pair (First) (First))"
         );
     }
+
+    #[test]
+    fn indexed_extract_returns_none_when_all_fifo_candidates_cycle() {
+        let mut egraph = EGraph::default();
+        egraph
+            .parse_and_run_program(
+                None,
+                r#"
+                (sort Expr)
+                (constructor Seed () Expr)
+                (constructor LoopA (Expr) Expr)
+                (constructor LoopB (Expr) Expr)
+                (let $seed (Seed))
+                (let $a (LoopA $seed))
+                (let $b (LoopB $seed))
+                (union $seed $a)
+                (union $seed $b)
+                (subsume (Seed))
+                "#,
+            )
+            .unwrap();
+
+        // Both non-subsumed rows in the FIFO chain (`LoopA` and `LoopB`) self-cycle,
+        // exhausting `while cur != NO_NEXT` in `extract_eq` and returning `None`.
+        let value = first_output(&egraph, "LoopA");
+        let sort = egraph.get_sort_by_name("Expr").unwrap().clone();
+        let mut termdag = TermDag::default();
+        assert_eq!(extract_root(&egraph, &mut termdag, value, sort), None);
+    }
 }
