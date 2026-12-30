@@ -842,7 +842,7 @@ mod tests {
         }
         let got = td.to_string(cur);
         assert_eq!(got, expected);
-        assert!(got.capacity() >= got.len());
+        assert_eq!(got.capacity(), got.len());
     }
 
     #[test]
@@ -865,7 +865,7 @@ mod tests {
             got,
             "(root (λ-left 0 π (∅) (pair \"«Ω»\" π (∅))) (λ-right 0 π (∅) (pair \"«Ω»\" π (∅))) (dup-lit \"«Ω»\" \"«Ω»\" 0) (pair \"«Ω»\" π (∅)))"
         );
-        assert!(got.capacity() >= got.len());
+        assert_eq!(got.capacity(), got.len());
     }
 
     #[test]
@@ -887,7 +887,7 @@ mod tests {
         assert_eq!(td.to_string(null_empty), "()");
         let null_utf8_str = td.to_string(null_utf8);
         assert_eq!(null_utf8_str, "(λ∅)");
-        assert!(null_utf8_str.capacity() >= null_utf8_str.len());
+        assert_eq!(null_utf8_str.capacity(), null_utf8_str.len());
     }
 
     #[test]
@@ -903,6 +903,7 @@ mod tests {
         assert!(got.starts_with(&"(s ".repeat(256)));
         assert!(got.contains("(base 7 z)"));
         assert!(got.ends_with(&" 7)".repeat(256)));
+        assert_eq!(got.capacity(), got.len());
     }
 
     #[test]
@@ -910,5 +911,13 @@ mod tests {
     fn test_to_string_panics_on_missing_term() {
         let td = TermDag::default();
         let _ = td.to_string(0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_to_string_panics_on_missing_child_term() {
+        let mut td = TermDag::default();
+        let bad = td.app("f".into(), vec![999]);
+        let _ = td.to_string(bad);
     }
 }
